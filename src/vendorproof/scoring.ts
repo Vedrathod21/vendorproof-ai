@@ -1,6 +1,6 @@
 /**
- * Claim-to-Proof scoring engine.
- * Ported directly from src/vendorproof/scoring.py.
+ * Claim-to-Proof scoring engine with fixed coverage calculation and mandatory decision gates.
+ * Prevents high aggregate scores from overriding critical mandatory failures.
  */
 
 import {
@@ -8,9 +8,13 @@ import {
   type DimensionScore,
   type EvidenceRequestPackage,
   EvidenceStatus,
+  isAcceptedEvidenceStatus,
+  isEvidenceExpired,
+  type MandatoryGateFlag,
   type VendorClaim,
 } from "./models";
 import { CLAIM_CATEGORIES, getEvidenceCatalog } from "./frameworks";
+import { analyzeClaimStatement } from "./claimIntelligence";
 
 export const DECISION_BANDS: Array<[number, string, string]> = [
   [
@@ -35,6 +39,8 @@ export const DECISION_BANDS: Array<[number, string, string]> = [
   ],
 ];
 
+const BAND_ORDER = ["REJECT", "REMEDIATE", "CONDITIONAL", "APPROVE"];
+
 export function bandForScore(score: number): [string, string] {
   for (const [threshold, band, desc] of DECISION_BANDS) {
     if (score >= threshold) {
@@ -45,23 +51,25 @@ export function bandForScore(score: number): [string, string] {
   return [last[1], last[2]];
 }
 
+function capBand(current: string, maxAllowed: string): string {
+  const curIdx = BAND_ORDER.indexOf(current);
+  const maxIdx = BAND_ORDER.indexOf(maxAllowed);
+  if (curIdx === -1 || maxIdx === -1) return current;
+  return BAND_ORDER[Math.min(curIdx, maxIdx)];
+}
+
 function scorePresence(
   claim: VendorClaim,
   required: string[]
 ): { coverage: number; missing: string[]; rationale: string } {
-  const acceptedStatuses = new Set<EvidenceStatus>([
-    EvidenceStatus.PROVIDED,
-    EvidenceStatus.VERIFIED,
-    EvidenceStatus.PARTIAL,
-  ]);
   const presentTypes = new Set(
     claim.evidence
-      .filter((e) => acceptedStatuses.has(e.status))
+      .filter((e) => isAcceptedEvidenceStatus(e.status) && !isEvidenceExpired(e))
       .map((e) => e.evidence_type)
   );
   const missing = required.filter((t) => !presentTypes.has(t));
   const coverage = 1.0 - missing.length / Math.max(required.length, 1);
-  const rationale = `${required.length - missing.length}/${required.length} required evidence types present.`;
+  const rationale = `${required.length - missing.length}/${required.length} required non-expired evidence types validly present.`;
   return { coverage, missing, rationale };
 }
 
@@ -75,7 +83,10 @@ function scoreTechnicalDepth(claim: VendorClaim): {
     "robustness_test_report",
     "detection_api_or_tool",
   ]);
-  const present = new Set(claim.evidence.map((e) => e.evidence_type));
+  const validEvidence = claim.evidence.filter(
+    (e) => isAcceptedEvidenceStatus(e.status) && !isEvidenceExpired(e)
+  );
+  const present = new Set(validEvidence.map((e) => e.evidence_type));
   let depthHits = 0;
   for (const t of present) {
     if (highValue.has(t)) depthHits += 1;
@@ -83,7 +94,7 @@ function scoreTechnicalDepth(claim: VendorClaim): {
   const mechanismBonus = Math.min(claim.claimed_mechanisms.length * 0.08, 0.25);
 
   let base = Math.min(depthHits / 3.0, 1.0) * 0.75 + mechanismBonus;
-  for (const e of claim.evidence) {
+  for (const e of validEvidence) {
     if (e.technical_score !== null && e.technical_score !== undefined) {
       base = Math.max(base, (base + e.technical_score) / 2);
     }
@@ -100,7 +111,11 @@ function scoreRobustness(claim: VendorClaim): {
   rationale: string;
   notes: string[];
 } {
-  const present = new Set(claim.evidence.map((e) => e.evidence_type));
+  const present = new Set(
+    claim.evidence
+      .filter((e) => isAcceptedEvidenceStatus(e.status) && !isEvidenceExpired(e))
+      .map((e) => e.evidence_type)
+  );
   const notes: string[] = [];
   let score: number;
 
@@ -144,7 +159,11 @@ function scoreInteroperability(claim: VendorClaim): {
   raw: number;
   rationale: string;
 } {
-  const present = new Set(claim.evidence.map((e) => e.evidence_type));
+  const present = new Set(
+    claim.evidence
+      .filter((e) => isAcceptedEvidenceStatus(e.status) && !isEvidenceExpired(e))
+      .map((e) => e.evidence_type)
+  );
   const mechanisms = claim.claimed_mechanisms.map((m) => m.toLowerCase());
   let score = 0.2;
   if (
@@ -173,8 +192,11 @@ function scoreIndependentValidation(claim: VendorClaim): {
 } {
   let score = 0.1;
   for (const e of claim.evidence) {
+    if (!isAcceptedEvidenceStatus(e.status) || isEvidenceExpired(e)) continue;
     if (e.status === EvidenceStatus.VERIFIED) {
       score = Math.max(score, 0.7);
+    } else if (e.status === EvidenceStatus.TECHNICALLY_VERIFIED) {
+      score = Math.max(score, 0.55);
     }
     if (
       (e.title ?? "").toLowerCase().includes("audit") ||
@@ -218,6 +240,7 @@ export function scoreClaim(claim: VendorClaim): ClaimScore {
   const dimensions: DimensionScore[] = [];
   const techNotes: string[] = [];
   const recommendations: string[] = [];
+  const gateFlags: MandatoryGateFlag[] = [];
 
   if ("presence" in weights) {
     const { coverage, missing, rationale } = scorePresence(claim, required);
@@ -231,7 +254,7 @@ export function scoreClaim(claim: VendorClaim): ClaimScore {
     });
     if (missing.length > 0) {
       recommendations.push(
-        `Request the following missing evidence: ${missing.join(", ")}.`
+        `Request the following missing or expired evidence: ${missing.join(", ")}.`
       );
     }
   }
@@ -309,7 +332,7 @@ export function scoreClaim(claim: VendorClaim): ClaimScore {
         weight: weights[dimKey],
         raw_score: raw,
         weighted_score: raw * weights[dimKey],
-        rationale: `Heuristic score for ${dimKey} based on evidence coverage.`,
+        rationale: `Heuristic score for ${dimKey} based on valid evidence coverage.`,
         missing_items: missing,
       });
     }
@@ -320,20 +343,92 @@ export function scoreClaim(claim: VendorClaim): ClaimScore {
     dimensions.reduce((sum, d) => sum + d.weighted_score, 0) / totalWeight;
   const overallScore = Math.round(overall01 * 100 * 10) / 10;
 
-  const [band, bandDesc] = bandForScore(overallScore);
-  recommendations.push(bandDesc);
+  const [uncappedBand, uncappedDesc] = bandForScore(overallScore);
+  let effectiveBand = uncappedBand;
 
+  // Mandatory Gate 1: Rejected required evidence caps decision to REMEDIATE
+  const rejectedRequired = claim.evidence.filter(
+    (e) =>
+      e.status === EvidenceStatus.REJECTED &&
+      required.includes(e.evidence_type)
+  );
+  if (rejectedRequired.length > 0) {
+    gateFlags.push({
+      code: "GATE_REJECTED_REQUIRED_EVIDENCE",
+      severity: "critical",
+      reason: `Rejected required artifact(s): ${rejectedRequired.map((e) => e.evidence_type).join(", ")}. Aggregate score cannot override rejected mandatory proof.`,
+      capped_band: "REMEDIATE",
+    });
+    effectiveBand = capBand(effectiveBand, "REMEDIATE");
+  }
+
+  // Mandatory Gate 2: Missing robustness report on genai_marking caps APPROVE -> CONDITIONAL
+  if (claim.claim_category === "genai_marking") {
+    const hasValidRobustness = claim.evidence.some(
+      (e) =>
+        e.evidence_type === "robustness_test_report" &&
+        isAcceptedEvidenceStatus(e.status) &&
+        !isEvidenceExpired(e)
+    );
+    if (!hasValidRobustness) {
+      gateFlags.push({
+        code: "GATE_MISSING_ROBUSTNESS_PROOF",
+        severity: "high",
+        reason:
+          "Missing valid robustness test report for EU AI Act Art. 50.2 marking claim. Decision capped below APPROVE.",
+        capped_band: "CONDITIONAL",
+      });
+      effectiveBand = capBand(effectiveBand, "CONDITIONAL");
+    }
+  }
+
+  // Mandatory Gate 3: Absolute/unqualified claim language requires independent verification
+  const intel = analyzeClaimStatement(
+    claim.claim_statement,
+    claim.claimed_mechanisms
+  );
+  const hasAbsoluteClaim = intel.findings.some(
+    (f) => f.kind === "absolute_claim"
+  );
+  const hasIndependentProof = claim.evidence.some(
+    (e) =>
+      isAcceptedEvidenceStatus(e.status) &&
+      !isEvidenceExpired(e) &&
+      (e.status === EvidenceStatus.VERIFIED || Boolean(e.metadata?.independent_lab))
+  );
+  if (hasAbsoluteClaim && !hasIndependentProof) {
+    gateFlags.push({
+      code: "GATE_UNVERIFIED_ABSOLUTE_CLAIM",
+      severity: "high",
+      reason:
+        "Claim contains absolute guarantee wording without independently verified evidence. Decision capped below APPROVE.",
+      capped_band: "CONDITIONAL",
+    });
+    effectiveBand = capBand(effectiveBand, "CONDITIONAL");
+  }
+
+  const effectiveDesc =
+    DECISION_BANDS.find(([, b]) => b === effectiveBand)?.[2] ?? uncappedDesc;
+  recommendations.push(effectiveDesc);
+
+  // Accurate evidence coverage: only accepted, non-expired required artifacts count
   let evidenceCoverage = 0.0;
   if (required.length > 0) {
-    const present = new Set(claim.evidence.map((e) => e.evidence_type));
-    const hits = required.filter((r) => present.has(r)).length;
+    const validPresent = new Set(
+      claim.evidence
+        .filter((e) => isAcceptedEvidenceStatus(e.status) && !isEvidenceExpired(e))
+        .map((e) => e.evidence_type)
+    );
+    const hits = required.filter((r) => validPresent.has(r)).length;
     evidenceCoverage = hits / required.length;
   }
 
   return {
     claim_id: claim.id,
     overall_score: overallScore,
-    decision_band: band,
+    uncapped_band: uncappedBand,
+    decision_band: effectiveBand,
+    gate_flags: gateFlags,
     dimension_scores: dimensions,
     evidence_coverage: Math.round(evidenceCoverage * 1000) / 1000,
     technical_feasibility_notes: techNotes,
@@ -342,7 +437,7 @@ export function scoreClaim(claim: VendorClaim): ClaimScore {
     framework_alignment: {
       primary: cat ? cat.primary_framework : null,
       eu_ai_act_art50: cat?.art50_codes ? [...cat.art50_codes] : [],
-      decision_band: band,
+      decision_band: effectiveBand,
     },
   };
 }
@@ -354,7 +449,11 @@ export function generateEvidenceRequest(
   const required = cat?.required_evidence ?? [];
   const catalog = getEvidenceCatalog();
 
-  const present = new Set(claim.evidence.map((e) => e.evidence_type));
+  const present = new Set(
+    claim.evidence
+      .filter((e) => isAcceptedEvidenceStatus(e.status) && !isEvidenceExpired(e))
+      .map((e) => e.evidence_type)
+  );
   const missing = required.filter((t) => !present.has(t));
 
   const items = required.map((t) => {

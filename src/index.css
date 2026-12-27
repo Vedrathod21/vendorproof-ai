@@ -1,9 +1,47 @@
 @import "tailwindcss";
 
+:root {
+  /* Core */
+  --cd-black: #030509;
+  --cd-midnight: #080f1d;
+  --cd-surface: #101827;
+
+  /* Typography */
+  --cd-ivory: #f4f3ef;
+  --cd-muted: #929cab;
+  --cd-silver: #d9e0e8;
+
+  /* Accents */
+  --cd-platinum: #aab7c8;
+  --cd-gold: #c8a96b;
+  --cd-blue: #315d91;
+  --cd-violet: #6550a0;
+
+  /* Borders */
+  --cd-border: #252f3d;
+
+  /* Fonts */
+  --cd-heading: "Cormorant Garamond", Georgia, serif;
+  --cd-display: "Instrument Serif", "Cormorant Garamond", serif;
+  --cd-body: "Manrope", system-ui, -apple-system, sans-serif;
+  --cd-nav: "Space Grotesk", "Manrope", sans-serif;
+  --cd-label: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  /* Layout */
+  --cd-radius: 14px;
+  --cd-container: 1440px;
+
+  /* Effects */
+  --cd-transition: 400ms ease;
+  --cd-shadow: 0 20px 60px #00000055;
+}
+
 @theme {
-  --font-serif-display: "Cormorant Garamond", Georgia, serif;
-  --font-serif-metric: "Instrument Serif", Georgia, serif;
+  --font-display: "Cormorant Garamond", Georgia, serif;
+  --font-editorial: "Instrument Serif", Georgia, serif;
   --font-sans: "Manrope", system-ui, -apple-system, sans-serif;
+  --font-nav: "Space Grotesk", "Manrope", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
 
   --color-cd-black: #030509;
   --color-cd-midnight: #080f1d;
@@ -19,16 +57,105 @@
 }
 
 @layer base {
+  html {
+    background-color: var(--cd-black);
+    color: var(--cd-ivory);
+    font-family: var(--cd-body);
+    -webkit-font-smoothing: antialiased;
+    scroll-behavior: smooth;
+  }
+
   body {
-    background-color: #030509;
-    color: #f4f3ef;
-    font-family: "Manrope", system-ui, -apple-system, sans-serif;
+    background-color: var(--cd-black);
+    background-image:
+      radial-gradient(ellipse 80% 45% at 20% -10%, rgba(49, 93, 145, 0.14), transparent 65%),
+      radial-gradient(ellipse 65% 40% at 88% 8%, rgba(101, 80, 160, 0.1), transparent 65%),
+      linear-gradient(180deg, #030509 0%, #080f1d 100%);
+    background-attachment: fixed;
+    color: var(--cd-ivory);
+    margin: 0;
   }
 
   h1,
   h2,
   h3 {
-    font-family: "Cormorant Garamond", Georgia, serif;
-    color: #c8a96b;
+    font-family: var(--cd-heading);
+    text-wrap: balance;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font-family: inherit;
+  }
+
+  :focus-visible {
+    outline: 1px solid var(--cd-gold);
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Signature Cloud Dynasty subtle fade-in entry */
+@keyframes cd-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.cd-enter {
+  animation: cd-fade-in 380ms ease both;
+}
+
+.cd-glass {
+  background-color: rgba(8, 15, 29, 0.84);
+  backdrop-filter: blur(12px);
+  border-color: var(--cd-border);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.28);
+}
+
+.cd-btn-metallic {
+  border: 1px solid rgba(200, 169, 107, 0.55);
+  background: linear-gradient(135deg, rgba(16, 24, 39, 0.95), rgba(8, 15, 29, 0.95));
+  color: var(--cd-gold);
+  transition: border-color var(--cd-transition), color var(--cd-transition), background var(--cd-transition);
+}
+
+.cd-btn-metallic:hover {
+  border-color: var(--cd-gold);
+  background: linear-gradient(135deg, #c8a96b, #d8bc82);
+  color: var(--cd-black);
+}
+
+.cd-nav-link {
+  font-family: var(--cd-nav);
+  position: relative;
+}
+
+.cd-nav-active::after {
+  content: "";
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--cd-platinum), var(--cd-gold), transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .cd-enter {
+    animation: none;
   }
 }

@@ -1,743 +1,628 @@
-import { useMemo, useState, type ChangeEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
-  CLAIM_CATEGORIES,
   ClaimStatus,
-  EvidenceStatus,
-  computeContentHash,
+  SAMPLE_DOSSIERS,
+  appendAuditEvent,
+  buildClaimFromSample,
   createId,
-  generateEvidenceRequest,
-  getEvidenceCatalog,
-  renderHtmlReport,
-  renderMarkdownReport,
+  createWorkspaceBackup,
+  deriveGapsForReview,
+  exportMasterPortfolioDocx,
+  exportMasterPortfolioPdf,
+  loadAuditEvents,
+  loadQuestionnaireResponses,
+  loadRegistry,
+  loadRemediationTasks,
+  loadWorkspaceProfile,
+  parseAndVerifyWorkspaceBackup,
+  resetRegistryToSamples,
+  saveAuditEvents,
+  saveQuestionnaireResponses,
+  saveRegistry,
+  saveRemediationTasks,
+  saveWorkspaceProfile,
   scoreClaim,
-  simulateWatermarkDetectability,
-  validateArtifact,
-  type ClaimScore,
-  type DetectabilityNote,
-  type EvidenceArtifact,
-  type EvidenceRequestPackage,
+  verifyAuditChain,
+  type AuditEvent,
+  type AuditEventType,
+  type LocalWorkspaceProfile,
+  type RemediationTask,
+  type SampleDossier,
+  type SavedReview,
   type VendorClaim,
 } from "./vendorproof";
+import { Sidebar, type WorkspaceView } from "./components/Sidebar";
+import { DashboardView } from "./components/DashboardView";
+import { ClaimReviewView } from "./components/ClaimReviewView";
+import { CopilotView } from "./components/CopilotView";
+import { RegistryView } from "./components/RegistryView";
+import { RemediationView } from "./components/RemediationView";
+import { EvidenceRequestsView } from "./components/EvidenceRequestsView";
+import { ArtifactValidatorView } from "./components/ArtifactValidatorView";
+import { FrameworksView } from "./components/FrameworksView";
+import { AuditTrailView } from "./components/AuditTrailView";
+import { GlobalSearchModal } from "./components/GlobalSearchModal";
+import { GraphSimView } from "./components/GraphSimView";
+import { CloudDynastyEmblem } from "./components/CloudDynastyEmblem";
 
-const MECHANISM_OPTIONS = [
-  "C2PA metadata",
-  "Imperceptible watermark (image)",
-  "SynthID-style text watermark",
-  "Visible label / disclosure",
-  "Detection API",
-  "Human review process",
-  "Other",
-];
+const VIEW_TITLES: Record<WorkspaceView, string> = {
+  dashboard: "Enterprise Dashboard",
+  review: "Claim Review",
+  copilot: "AI Compliance Copilot",
+  registry: "Vendor Registry",
+  remediation: "Remediation Tracker",
+  requests: "Evidence Requests",
+  validator: "Artifact Validator",
+  frameworks: "Framework Crosswalk",
+  graphsim: "Knowledge Graph & Simulation",
+  audit: "Audit Trail",
+};
 
-const DEFAULT_CLAIM_STATEMENT =
-  "All synthetic image and video outputs are marked with C2PA Content Credentials " +
-  "and an imperceptible watermark designed to survive common transformations. " +
-  "A free detection endpoint is provided. Text outputs carry a machine-readable header " +
-  "and optional statistical watermark where technically feasible.";
-
-interface EvidenceUploadState {
-  title: string;
-  filename: string | null;
-  contentHash: string | null;
-  contentBytes: Uint8Array | null;
-  status: EvidenceStatus | null;
-  technicalScore: number | null;
-  notes: string[];
-  markProvidedDemo: boolean;
-}
-
-interface ScoreOutput {
-  claim: VendorClaim;
-  score: ClaimScore;
-  detectNote: DetectabilityNote;
-  markdownReport: string;
-  htmlReport: string;
-  evidenceRequest: EvidenceRequestPackage;
-}
-
-function downloadTextFile(
-  content: string,
-  filename: string,
-  mimeType: string
-) {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+function createBlankClaim(): VendorClaim {
+  return {
+    id: createId(),
+    vendor_name: "",
+    product_or_service: "",
+    claim_category: "genai_marking",
+    claim_statement: "",
+    claimed_mechanisms: [],
+    frameworks_targeted: ["EU AI Act Art. 50"],
+    submitted_at: new Date().toISOString(),
+    status: ClaimStatus.DRAFT,
+    evidence: [],
+  };
 }
 
 export default function App() {
-  const catalog = useMemo(() => getEvidenceCatalog(), []);
-  const categoryKeys = useMemo(() => Object.keys(CLAIM_CATEGORIES), []);
+  const [activeView, setActiveView] = useState<WorkspaceView>("dashboard");
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [backupMessage, setBackupMessage] = useState<{
+    kind: "ok" | "error";
+    text: string;
+  } | null>(null);
+  const [registry, setRegistry] = useState<SavedReview[]>(() => loadRegistry());
+  const [scrollProgress, setScrollProgress] = useState(0);
 
-  const [vendorName, setVendorName] = useState("NovaSynth Labs");
-  const [product, setProduct] = useState("NovaGen Studio (genAI image + text)");
-  const [category, setCategory] = useState(categoryKeys[0] ?? "genai_marking");
-  const [mechanisms, setMechanisms] = useState<string[]>([
-    "C2PA metadata",
-    "Imperceptible watermark (image)",
-  ]);
-  const [claimStatement, setClaimStatement] = useState(DEFAULT_CLAIM_STATEMENT);
-  const [evidenceStates, setEvidenceStates] = useState<
-    Record<string, EvidenceUploadState>
-  >({});
-  const [expandedItems, setExpandedItems] = useState<Record<string, boolean>>(
-    {}
-  );
-  const [output, setOutput] = useState<ScoreOutput | null>(null);
-
-  const requiredEvidence =
-    CLAIM_CATEGORIES[category]?.required_evidence ?? [];
-
-  const getEvidenceState = (etype: string): EvidenceUploadState => {
-    const existing = evidenceStates[etype];
-    if (existing) return existing;
-    return {
-      title: catalog[etype]?.name ?? etype,
-      filename: null,
-      contentHash: null,
-      contentBytes: null,
-      status: null,
-      technicalScore: null,
-      notes: [],
-      markProvidedDemo: false,
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setSearchOpen((prev) => !prev);
+      }
     };
+    const onScroll = () => {
+      const max =
+        document.documentElement.scrollHeight - window.innerHeight;
+      if (max <= 0) {
+        setScrollProgress(0);
+        return;
+      }
+      setScrollProgress(Math.min(100, Math.max(0, (window.scrollY / max) * 100)));
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("scroll", onScroll, { passive: true });
+    onScroll();
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("scroll", onScroll);
+    };
+  }, []);
+  const [remediationTasks, setRemediationTasks] = useState<RemediationTask[]>(
+    () => loadRemediationTasks(registry)
+  );
+  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>(() =>
+    loadAuditEvents()
+  );
+  const [workspaceProfile, setWorkspaceProfile] =
+    useState<LocalWorkspaceProfile>(() => loadWorkspaceProfile());
+  const [activeClaim, setActiveClaim] = useState<VendorClaim>(() =>
+    buildClaimFromSample(SAMPLE_DOSSIERS[0])
+  );
+
+  const auditRef = useRef<AuditEvent[]>(auditEvents);
+  const auditQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const profileRef = useRef<LocalWorkspaceProfile>(workspaceProfile);
+
+  const handleUpdateWorkspaceProfile = (next: LocalWorkspaceProfile) => {
+    profileRef.current = next;
+    setWorkspaceProfile(next);
+    saveWorkspaceProfile(next);
   };
 
-  const toggleMechanism = (option: string) => {
-    setMechanisms((prev) => {
-      const next = prev.includes(option)
-        ? prev.filter((item) => item !== option)
-        : [...prev, option];
-      // Re-run artifact validation for any already-uploaded files
-      setEvidenceStates((prevStates) => {
-        const updated = { ...prevStates };
-        for (const [etype, st] of Object.entries(updated)) {
-          if (st.filename || st.contentBytes) {
-            const res = validateArtifact(
-              etype,
-              st.filename,
-              st.contentBytes,
-              next
-            );
-            updated[etype] = {
-              ...st,
-              status: res.status,
-              technicalScore: res.technical_score,
-              notes: res.notes,
-            };
-          }
-        }
-        return updated;
+  const logAudit = (
+    event_type: AuditEventType,
+    target_id: string,
+    target_label: string,
+    summary: string
+  ) => {
+    const p = profileRef.current;
+    const actorName = p.reviewerName.trim() || "Local Reviewer";
+    const actorOrg = p.organization.trim();
+    const actor = actorOrg
+      ? `${actorName} (${p.role} · ${actorOrg})`
+      : `${actorName} (${p.role})`;
+
+    auditQueueRef.current = auditQueueRef.current.then(async () => {
+      const next = await appendAuditEvent(auditRef.current, {
+        actor,
+        event_type,
+        target_id,
+        target_label,
+        summary,
       });
-      return next;
+      auditRef.current = next;
+      setAuditEvents(next);
     });
   };
 
-  const handleFileUpload = async (
-    etype: string,
-    event: ChangeEvent<HTMLInputElement>
-  ) => {
-    const file = event.target.files?.[0];
-    if (!file) {
-      setEvidenceStates((prev) => ({
-        ...prev,
-        [etype]: {
-          ...getEvidenceState(etype),
-          filename: null,
-          contentHash: null,
-          contentBytes: null,
-          status: null,
-          technicalScore: null,
-          notes: [],
-        },
-      }));
-      return;
-    }
-
-    const buffer = await file.arrayBuffer();
-    const content = new Uint8Array(buffer);
-    const validation = validateArtifact(etype, file.name, content, mechanisms);
-    const hash = await computeContentHash(content);
-
-    setEvidenceStates((prev) => ({
-      ...prev,
-      [etype]: {
-        ...(prev[etype] ?? {
-          title: catalog[etype]?.name ?? etype,
-          markProvidedDemo: false,
-        }),
-        filename: file.name,
-        contentHash: hash || null,
-        contentBytes: content,
-        status: validation.status,
-        technicalScore: validation.technical_score,
-        notes: validation.notes,
-      },
-    }));
-  };
-
-  const handleTitleChange = (etype: string, value: string) => {
-    setEvidenceStates((prev) => ({
-      ...prev,
-      [etype]: {
-        ...getEvidenceState(etype),
-        title: value,
-      },
-    }));
-  };
-
-  const handleMarkProvidedChange = (etype: string, checked: boolean) => {
-    setEvidenceStates((prev) => ({
-      ...prev,
-      [etype]: {
-        ...getEvidenceState(etype),
-        markProvidedDemo: checked,
-      },
-    }));
-  };
-
-  const toggleExpanded = (etype: string) => {
-    setExpandedItems((prev) => ({ ...prev, [etype]: !prev[etype] }));
-  };
-
-  const handleRunScoring = () => {
-    const now = new Date().toISOString();
-    const evidenceList: EvidenceArtifact[] = [];
-
-    for (const etype of requiredEvidence) {
-      const st = getEvidenceState(etype);
-      if (st.filename && st.status) {
-        evidenceList.push({
-          id: createId(),
-          evidence_type: etype,
-          title: st.title,
-          filename: st.filename,
-          content_hash: st.contentHash,
-          uploaded_at: now,
-          status: st.status,
-          technical_score: st.technicalScore,
-          reviewer_notes: st.notes.join("; "),
-          metadata: {},
-        });
-      } else if (st.markProvidedDemo) {
-        evidenceList.push({
-          id: createId(),
-          evidence_type: etype,
-          title: st.title,
-          uploaded_at: now,
-          status: EvidenceStatus.PROVIDED,
-          technical_score: 0.45,
-          reviewer_notes: "Demo placeholder – no binary artifact supplied.",
-          metadata: {},
-        });
-      }
-    }
-
-    const claim: VendorClaim = {
-      id: createId(),
-      vendor_name: vendorName,
-      product_or_service: product,
-      claim_category: category,
-      claim_statement: claimStatement,
-      claimed_mechanisms: mechanisms,
-      frameworks_targeted: [],
-      submitted_at: now,
-      status: ClaimStatus.SUBMITTED,
-      evidence: evidenceList,
-    };
-
+  const handleSaveReview = (claim: VendorClaim) => {
     const score = scoreClaim(claim);
-    const detectNote = simulateWatermarkDetectability(
-      claimStatement,
-      mechanisms
-    );
-    const markdownReport = renderMarkdownReport(claim, score);
-    const htmlReport = renderHtmlReport(claim, score);
-    const evidenceRequest = generateEvidenceRequest(claim);
-
-    setOutput({
+    const entry: SavedReview = {
+      id: claim.id,
       claim,
       score,
-      detectNote,
-      markdownReport,
-      htmlReport,
-      evidenceRequest,
+      updated_at: score.scored_at,
+    };
+
+    const nextRegistry = (() => {
+      const idx = registry.findIndex((item) => item.id === claim.id);
+      return idx >= 0
+        ? registry.map((item, i) => (i === idx ? entry : item))
+        : [entry, ...registry];
+    })();
+
+    setRegistry(nextRegistry);
+    saveRegistry(nextRegistry);
+    setActiveClaim(claim);
+
+    // Sync any newly introduced gaps without overwriting existing edits
+    const newGaps = deriveGapsForReview(entry);
+    setRemediationTasks((prev) => {
+      const existingKeys = new Set(prev.map((t) => t.gap_key));
+      const toAdd = newGaps.filter((g) => !existingKeys.has(g.gap_key));
+      if (toAdd.length === 0) return prev;
+      const merged = [...toAdd, ...prev];
+      saveRemediationTasks(merged);
+      return merged;
     });
+
+    logAudit(
+      "review_saved",
+      claim.id,
+      claim.vendor_name,
+      `Saved review (${score.overall_score.toFixed(1)} / ${score.decision_band}, ${Math.round(score.evidence_coverage * 100)}% coverage)`
+    );
   };
 
+  const handleDeleteReview = (id: string) => {
+    const target = registry.find((r) => r.id === id);
+    const next = registry.filter((item) => item.id !== id);
+    setRegistry(next);
+    saveRegistry(next);
+    if (target) {
+      logAudit(
+        "review_deleted",
+        id,
+        target.claim.vendor_name,
+        `Deleted vendor review for ${target.claim.product_or_service}`
+      );
+    }
+  };
+
+  const handleResetSamples = () => {
+    const seeded = resetRegistryToSamples();
+    setRegistry(seeded);
+    logAudit(
+      "registry_reset",
+      "registry",
+      "Vendor Registry",
+      "Restored default sample vendor dossiers."
+    );
+  };
+
+  const handleUpdateTask = (id: string, patch: Partial<RemediationTask>) => {
+    const target = remediationTasks.find((t) => t.id === id);
+    const next = remediationTasks.map((t) =>
+      t.id === id
+        ? { ...t, ...patch, updated_at: new Date().toISOString() }
+        : t
+    );
+    setRemediationTasks(next);
+    saveRemediationTasks(next);
+    if (target && patch.status && patch.status !== target.status) {
+      logAudit(
+        "remediation_updated",
+        id,
+        target.vendor_name,
+        `Changed "${target.title}" status to ${patch.status}`
+      );
+    }
+  };
+
+  const handleDeleteTask = (id: string) => {
+    const next = remediationTasks.filter((t) => t.id !== id);
+    setRemediationTasks(next);
+    saveRemediationTasks(next);
+  };
+
+  const handleSyncGaps = () => {
+    const existingKeys = new Set(remediationTasks.map((t) => t.gap_key));
+    const additions = registry
+      .flatMap((r) => deriveGapsForReview(r))
+      .filter((g) => !existingKeys.has(g.gap_key));
+    if (additions.length > 0) {
+      const next = [...additions, ...remediationTasks];
+      setRemediationTasks(next);
+      saveRemediationTasks(next);
+    }
+    logAudit(
+      "remediation_synced",
+      "remediation",
+      "Remediation Tracker",
+      `Synced gaps from registry (${additions.length} new tasks created).`
+    );
+  };
+
+  const handleOpenClaim = (claim: VendorClaim) => {
+    setActiveClaim(claim);
+    setActiveView("review");
+  };
+
+  const handleLoadSample = (sample: SampleDossier) => {
+    setActiveClaim(buildClaimFromSample(sample));
+  };
+
+  const handleNewBlankClaim = () => {
+    setActiveClaim(createBlankClaim());
+    setActiveView("review");
+  };
+
+  const handleOpenRequestView = (claim: VendorClaim) => {
+    setActiveClaim(claim);
+    setActiveView("requests");
+  };
+
+  const handleExportMasterPdf = async () => {
+    const verification = await verifyAuditChain(auditRef.current);
+    const filename = exportMasterPortfolioPdf({
+      profile: profileRef.current,
+      reviews: registry,
+      remediationTasks,
+      auditEvents: auditRef.current,
+      auditValid: verification.valid,
+    });
+    logAudit(
+      "report_exported",
+      "master_portfolio",
+      "Master Portfolio Report",
+      `Exported consolidated PDF report (${filename})`
+    );
+  };
+
+  const handleExportMasterDocx = async () => {
+    const verification = await verifyAuditChain(auditRef.current);
+    const filename = await exportMasterPortfolioDocx({
+      profile: profileRef.current,
+      reviews: registry,
+      remediationTasks,
+      auditEvents: auditRef.current,
+      auditValid: verification.valid,
+    });
+    logAudit(
+      "report_exported",
+      "master_portfolio",
+      "Master Portfolio Report",
+      `Exported consolidated DOCX report (${filename})`
+    );
+  };
+
+  const handleExportBackup = async () => {
+    try {
+      const backup = await createWorkspaceBackup({
+        profile: profileRef.current,
+        reviews: registry,
+        remediation_tasks: remediationTasks,
+        audit_events: auditRef.current,
+        questionnaire_responses: loadQuestionnaireResponses(),
+      });
+      const blob = new Blob([JSON.stringify(backup, null, 2)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `vendorproof_workspace_backup_${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setBackupMessage({
+        kind: "ok",
+        text: `Exported backup (${backup.sha256.slice(0, 10)}…).`,
+      });
+    } catch {
+      setBackupMessage({
+        kind: "error",
+        text: "Failed to generate workspace backup.",
+      });
+    }
+  };
+
+  const handleImportBackup = async (file: File) => {
+    try {
+      const text = await file.text();
+      const result = await parseAndVerifyWorkspaceBackup(text);
+      if (!result.ok || !result.payload) {
+        setBackupMessage({
+          kind: "error",
+          text: result.error || "Invalid backup file.",
+        });
+        return;
+      }
+      const p = result.payload;
+      setRegistry(p.reviews);
+      saveRegistry(p.reviews);
+      setRemediationTasks(p.remediation_tasks);
+      saveRemediationTasks(p.remediation_tasks);
+      auditRef.current = p.audit_events;
+      setAuditEvents(p.audit_events);
+      saveAuditEvents(p.audit_events);
+      saveQuestionnaireResponses(p.questionnaire_responses);
+      handleUpdateWorkspaceProfile(p.profile);
+      setBackupMessage({
+        kind: "ok",
+        text: `Restored ${p.reviews.length} review(s) with verified SHA-256 checksum.`,
+      });
+    } catch {
+      setBackupMessage({
+        kind: "error",
+        text: "Unable to read backup file.",
+      });
+    }
+  };
+
+  const openGapCount = remediationTasks.filter(
+    (t) => t.status !== "resolved"
+  ).length;
+
   return (
-    <div className="flex min-h-screen flex-col bg-[#030509] text-[#F4F3EF] md:flex-row">
-      {/* Sidebar */}
-      <aside className="w-full shrink-0 border-b border-[#252F3D] bg-[#080F1D] p-6 md:w-72 md:border-r md:border-b-0">
-        <h2 className="font-[family-name:var(--font-serif-display)] text-2xl font-medium tracking-wide text-[#C8A96B]">
-          ∞ Cloud Dynasty
-        </h2>
-        <p className="mt-4 text-sm leading-relaxed text-[#F4F3EF]">
-          <strong className="font-semibold">
-            Celestial Sovereignty Palette
-          </strong>
-          <br />
-          <span className="text-[#D9E0E8]">
-            Infinite Black · Midnight Navy · Dynasty Gold · Platinum
-          </span>
-        </p>
+    <div className="flex min-h-screen bg-[#030509] text-[#F4F3EF]">
+      <Sidebar
+        activeView={activeView}
+        onSelectView={setActiveView}
+        reviewCount={registry.length}
+        openGapCount={openGapCount}
+        workspaceProfile={workspaceProfile}
+        onUpdateWorkspaceProfile={handleUpdateWorkspaceProfile}
+        onExportBackup={handleExportBackup}
+        onImportBackup={handleImportBackup}
+        backupMessage={backupMessage}
+        mobileOpen={mobileNavOpen}
+        onCloseMobile={() => setMobileNavOpen(false)}
+      />
 
-        <hr className="my-5 border-[#252F3D]" />
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Clean single-line midnight glass header with subtle scroll indicator */}
+        <header className="cd-glass sticky top-0 z-20 flex h-16 items-center justify-between gap-4 border-b border-[#252F3D] px-6">
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 top-0 h-[1.5px] bg-transparent"
+          >
+            <div
+              className="h-full bg-gradient-to-r from-[#315D91] via-[#AAB7C8] to-[#C8A96B]"
+              style={{ width: `${scrollProgress}%` }}
+            />
+          </div>
 
-        <div className="text-sm">
-          <p className="font-semibold text-[#F4F3EF]">Frameworks</p>
-          <ul className="mt-2 list-disc space-y-1 pl-5 text-[#D9E0E8]">
-            <li>EU AI Act Art. 50</li>
-            <li>NIST AI RMF 1.0</li>
-            <li>ISO/IEC 42001:2023</li>
-          </ul>
-        </div>
-
-        <hr className="my-5 border-[#252F3D]" />
-
-        <p className="text-sm italic leading-relaxed text-[#929CAB]">
-          This demo produces decision-support scores only. It is not a
-          conformity assessment or legal advice.
-        </p>
-      </aside>
-
-      {/* Main Content */}
-      <main className="min-w-0 flex-1 px-6 py-8 md:px-10">
-        <div className="mx-auto max-w-5xl">
-          <header>
-            <h1 className="font-[family-name:var(--font-serif-display)] text-4xl font-medium tracking-wide text-[#C8A96B] md:text-5xl">
-              VENDORPROOF AI
-            </h1>
-            <p className="mt-2 text-xs tracking-wide text-[#929CAB] md:text-sm">
-              Cloud Dynasty · Beyond Boundaries. Beyond Time. · Claim-to-Proof
-              Scoring for Vendor AI Compliance
-            </p>
-          </header>
-
-          {/* 1 · Register Vendor Claim */}
-          <section className="mt-10">
-            <h2 className="font-[family-name:var(--font-serif-display)] text-2xl font-medium text-[#C8A96B]">
-              1 · Register Vendor Claim
-            </h2>
-
-            <div className="mt-4 grid grid-cols-1 gap-5 md:grid-cols-2">
-              <div className="space-y-4">
-                <div>
-                  <label
-                    htmlFor="vendor-name"
-                    className="mb-1.5 block text-sm text-[#D9E0E8]"
-                  >
-                    Vendor name
-                  </label>
-                  <input
-                    id="vendor-name"
-                    type="text"
-                    value={vendorName}
-                    onChange={(e) => setVendorName(e.target.value)}
-                    className="w-full rounded-lg border border-[#252F3D] bg-[#101827] px-3 py-2 text-sm text-[#F4F3EF] focus:border-[#C8A96B] focus:outline-none"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="product-service"
-                    className="mb-1.5 block text-sm text-[#D9E0E8]"
-                  >
-                    Product / Service
-                  </label>
-                  <input
-                    id="product-service"
-                    type="text"
-                    value={product}
-                    onChange={(e) => setProduct(e.target.value)}
-                    className="w-full rounded-lg border border-[#252F3D] bg-[#101827] px-3 py-2 text-sm text-[#F4F3EF] focus:border-[#C8A96B] focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-4">
-                <div>
-                  <label
-                    htmlFor="claim-category"
-                    className="mb-1.5 block text-sm text-[#D9E0E8]"
-                  >
-                    Claim category
-                  </label>
-                  <select
-                    id="claim-category"
-                    value={category}
-                    onChange={(e) => setCategory(e.target.value)}
-                    className="w-full rounded-lg border border-[#252F3D] bg-[#101827] px-3 py-2 text-sm text-[#F4F3EF] focus:border-[#C8A96B] focus:outline-none"
-                  >
-                    {categoryKeys.map((key) => (
-                      <option key={key} value={key}>
-                        {CLAIM_CATEGORIES[key].title}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <span className="mb-1.5 block text-sm text-[#D9E0E8]">
-                    Claimed marking / transparency mechanisms
-                  </span>
-                  <div className="flex flex-wrap gap-2 rounded-lg border border-[#252F3D] bg-[#101827] p-2.5">
-                    {MECHANISM_OPTIONS.map((option) => {
-                      const active = mechanisms.includes(option);
-                      return (
-                        <button
-                          key={option}
-                          type="button"
-                          onClick={() => toggleMechanism(option)}
-                          className={`rounded-md border px-2.5 py-1 text-xs transition ${
-                            active
-                              ? "border-[#C8A96B] bg-[#315D91]/40 text-[#F4F3EF]"
-                              : "border-[#252F3D] bg-[#080F1D] text-[#929CAB] hover:text-[#D9E0E8]"
-                          }`}
-                        >
-                          {option}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div className="mt-4">
-              <label
-                htmlFor="claim-statement"
-                className="mb-1.5 block text-sm text-[#D9E0E8]"
-              >
-                Claim statement
-              </label>
-              <textarea
-                id="claim-statement"
-                rows={4}
-                value={claimStatement}
-                onChange={(e) => setClaimStatement(e.target.value)}
-                className="w-full rounded-lg border border-[#252F3D] bg-[#101827] px-3 py-2 text-sm text-[#F4F3EF] focus:border-[#C8A96B] focus:outline-none"
-              />
-            </div>
-          </section>
-
-          {/* 2 · Attach Evidence Artifacts */}
-          <section className="mt-10">
-            <h2 className="font-[family-name:var(--font-serif-display)] text-2xl font-medium text-[#C8A96B]">
-              2 · Attach Evidence Artifacts
-            </h2>
-            <p className="mt-2 text-sm text-[#D9E0E8]">
-              <strong className="font-semibold">
-                Required evidence types for this category:
-              </strong>{" "}
-              <code className="rounded bg-[#101827] px-1.5 py-0.5 text-xs text-[#C8A96B]">
-                {requiredEvidence.join(", ")}
-              </code>
-            </p>
-
-            <div className="mt-4 space-y-2.5">
-              {requiredEvidence.map((etype) => {
-                const info = catalog[etype];
-                const state = getEvidenceState(etype);
-                const isOpen = Boolean(expandedItems[etype]);
-
-                return (
-                  <div
-                    key={etype}
-                    className="overflow-hidden rounded-lg border border-[#252F3D] bg-[#080F1D]"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => toggleExpanded(etype)}
-                      className="flex w-full items-center justify-between px-4 py-3 text-left text-sm text-[#F4F3EF] hover:bg-[#101827]"
-                    >
-                      <span>
-                        {info?.name ?? etype}{" "}
-                        <code className="ml-1 rounded bg-[#101827] px-1.5 py-0.5 text-xs text-[#AAB7C8]">
-                          {etype}
-                        </code>
-                      </span>
-                      <span className="ml-4 text-xs text-[#929CAB]">
-                        {state.filename
-                          ? `Uploaded · ${state.status}`
-                          : state.markProvidedDemo
-                            ? "Marked provided (demo)"
-                            : isOpen
-                              ? "▾"
-                              : "▸"}
-                      </span>
-                    </button>
-
-                    {isOpen && (
-                      <div className="space-y-3 border-t border-[#252F3D] bg-[#030509]/50 p-4">
-                        <p className="text-xs text-[#929CAB]">
-                          {info?.description ?? ""}
-                        </p>
-
-                        <div>
-                          <label
-                            htmlFor={`up-${etype}`}
-                            className="mb-1 block text-xs text-[#D9E0E8]"
-                          >
-                            Upload for {etype}
-                          </label>
-                          <input
-                            id={`up-${etype}`}
-                            type="file"
-                            onChange={(e) => handleFileUpload(etype, e)}
-                            className="block w-full rounded-lg border border-[#252F3D] bg-[#101827] px-3 py-2 text-xs text-[#D9E0E8] file:mr-3 file:rounded file:border-0 file:bg-[#315D91] file:px-3 file:py-1 file:text-xs file:text-[#F4F3EF]"
-                          />
-                        </div>
-
-                        <div>
-                          <label
-                            htmlFor={`title-${etype}`}
-                            className="mb-1 block text-xs text-[#D9E0E8]"
-                          >
-                            Title / label
-                          </label>
-                          <input
-                            id={`title-${etype}`}
-                            type="text"
-                            value={state.title}
-                            onChange={(e) =>
-                              handleTitleChange(etype, e.target.value)
-                            }
-                            className="w-full rounded-lg border border-[#252F3D] bg-[#101827] px-3 py-1.5 text-sm text-[#F4F3EF] focus:border-[#C8A96B] focus:outline-none"
-                          />
-                        </div>
-
-                        {state.filename && state.status ? (
-                          <div className="rounded-lg border border-[#252F3D] bg-[#101827] p-3 text-xs">
-                            <p className="text-[#F4F3EF]">
-                              Validation status:{" "}
-                              <strong className="font-semibold text-[#C8A96B]">
-                                {state.status}
-                              </strong>{" "}
-                              · technical signal:{" "}
-                              {(state.technicalScore ?? 0).toFixed(2)}
-                            </p>
-                            {state.notes.map((note, idx) => (
-                              <p key={idx} className="mt-1 text-[#929CAB]">
-                                • {note}
-                              </p>
-                            ))}
-                          </div>
-                        ) : (
-                          <label className="flex cursor-pointer items-center gap-2 text-xs text-[#D9E0E8]">
-                            <input
-                              type="checkbox"
-                              checked={state.markProvidedDemo}
-                              onChange={(e) =>
-                                handleMarkProvidedChange(
-                                  etype,
-                                  e.target.checked
-                                )
-                              }
-                              className="h-4 w-4 accent-[#C8A96B]"
-                            />
-                            Mark as provided (no file – demo only)
-                          </label>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-
-          {/* 3 · Score Claim */}
-          <section className="mt-10">
-            <h2 className="font-[family-name:var(--font-serif-display)] text-2xl font-medium text-[#C8A96B]">
-              3 · Score Claim
-            </h2>
-
+          <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
-              onClick={handleRunScoring}
-              className="mt-4 cursor-pointer rounded-[14px] border border-[#AAB7C8] bg-gradient-to-r from-[#315D91] to-[#6550A0] px-5 py-2.5 text-sm font-medium text-[#F4F3EF] transition hover:opacity-95"
+              onClick={() => setMobileNavOpen(true)}
+              aria-label="Open navigation"
+              className="cursor-pointer rounded border border-[#252F3D] px-2 py-1 text-xs text-[#D9E0E8] md:hidden"
             >
-              Run Claim-to-Proof Scoring
+              Menu
             </button>
+            <div className="flex min-w-0 items-center gap-2.5 text-sm">
+              <span className="hidden whitespace-nowrap font-[family-name:var(--font-mono)] text-[10px] uppercase tracking-[0.22em] text-[#929CAB] lg:inline">
+                Beyond Boundaries · Beyond Time
+              </span>
+              <span
+                aria-hidden="true"
+                className="hidden text-[#252F3D] lg:inline"
+              >
+                /
+              </span>
+              <h1 className="truncate whitespace-nowrap font-[family-name:var(--font-display)] text-2xl font-medium tracking-[0.01em] text-[#F4F3EF]">
+                {VIEW_TITLES[activeView]}
+              </h1>
+            </div>
+          </div>
 
-            {output ? (
-              <div className="mt-6 space-y-6">
-                <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/30 px-4 py-3 text-sm text-emerald-200">
-                  Score computed:{" "}
-                  <strong className="font-semibold">
-                    {output.score.overall_score} / 100
-                  </strong>{" "}
-                  →{" "}
-                  <strong className="font-semibold">
-                    {output.score.decision_band}
-                  </strong>
-                </div>
+          <div className="flex shrink-0 items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setSearchOpen(true)}
+              aria-label="Search workspace"
+              className="hidden cursor-pointer items-center gap-2 whitespace-nowrap rounded-md border border-[#252F3D] bg-[#080F1D]/80 px-3 py-2 text-xs text-[#AAB7C8] transition-colors hover:border-[#C8A96B]/70 hover:text-[#F4F3EF] sm:flex"
+            >
+              <span>Search</span>
+              <span className="rounded border border-[#252F3D] px-1 font-[family-name:var(--font-mono)] text-[10px] text-[#929CAB]">
+                ⌘K
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={handleNewBlankClaim}
+              className="cd-btn-metallic shrink-0 cursor-pointer whitespace-nowrap rounded-md px-4 py-2 font-[family-name:var(--font-nav)] text-xs font-medium tracking-[0.04em]"
+            >
+              New Claim Review
+            </button>
+          </div>
+        </header>
 
-                {/* Metrics */}
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                  <div className="rounded-[14px] border border-[#252F3D] bg-[#080F1D] p-4">
-                    <p className="text-xs text-[#929CAB]">Overall Score</p>
-                    <p className="mt-1 font-[family-name:var(--font-serif-metric)] text-4xl text-[#C8A96B]">
-                      {output.score.overall_score}
-                    </p>
-                  </div>
-                  <div className="rounded-[14px] border border-[#252F3D] bg-[#080F1D] p-4">
-                    <p className="text-xs text-[#929CAB]">Decision Band</p>
-                    <p className="mt-1 font-[family-name:var(--font-serif-metric)] text-4xl text-[#C8A96B]">
-                      {output.score.decision_band}
-                    </p>
-                  </div>
-                  <div className="rounded-[14px] border border-[#252F3D] bg-[#080F1D] p-4">
-                    <p className="text-xs text-[#929CAB]">Evidence Coverage</p>
-                    <p className="mt-1 font-[family-name:var(--font-serif-metric)] text-4xl text-[#C8A96B]">
-                      {Math.round(output.score.evidence_coverage * 100)}%
-                    </p>
-                  </div>
-                </div>
+        <main className="flex-1 px-6 py-8">
+          <div key={activeView} className="cd-enter">
+          {activeView === "dashboard" && (
+            <DashboardView
+              reviews={registry}
+              remediationTasks={remediationTasks}
+              auditEvents={auditEvents}
+              onOpenClaim={handleOpenClaim}
+              onNavigate={setActiveView}
+              onExportMasterPdf={handleExportMasterPdf}
+              onExportMasterDocx={handleExportMasterDocx}
+            />
+          )}
 
-                {/* Dimension breakdown */}
-                <div>
-                  <h3 className="font-[family-name:var(--font-serif-display)] text-xl font-medium text-[#C8A96B]">
-                    Dimension breakdown
-                  </h3>
-                  <div className="mt-3 space-y-3">
-                    {output.score.dimension_scores.map((d) => (
-                      <div
-                        key={d.dimension}
-                        className="rounded-lg border border-[#252F3D] bg-[#080F1D] p-4 text-sm"
-                      >
-                        <p className="text-[#F4F3EF]">
-                          <strong className="font-semibold">
-                            {d.dimension}
-                          </strong>{" "}
-                          (w={d.weight.toFixed(2)}) → raw{" "}
-                          {d.raw_score.toFixed(2)} · weighted{" "}
-                          {d.weighted_score.toFixed(3)}
-                        </p>
-                        <p className="mt-1 text-xs text-[#929CAB]">
-                          {d.rationale}
-                        </p>
-                        {d.missing_items.length > 0 && (
-                          <div className="mt-2 rounded border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
-                            Missing: {d.missing_items.join(", ")}
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </div>
+          {activeView === "review" && (
+            <ClaimReviewView
+              activeClaim={activeClaim}
+              registry={registry}
+              onSaveReview={handleSaveReview}
+              onOpenRequestView={handleOpenRequestView}
+              onLoadSample={handleLoadSample}
+              onResetBlank={handleNewBlankClaim}
+              onLogAudit={logAudit}
+            />
+          )}
 
-                {/* Technical feasibility notes */}
-                {output.score.technical_feasibility_notes.length > 0 && (
-                  <div>
-                    <h3 className="font-[family-name:var(--font-serif-display)] text-xl font-medium text-[#C8A96B]">
-                      Technical feasibility notes
-                    </h3>
-                    <div className="mt-3 space-y-2">
-                      {output.score.technical_feasibility_notes.map(
-                        (note, idx) => (
-                          <div
-                            key={idx}
-                            className="rounded-lg border border-sky-500/40 bg-sky-950/30 px-4 py-3 text-sm text-sky-100"
-                          >
-                            {note}
-                          </div>
-                        )
-                      )}
-                    </div>
-                  </div>
-                )}
+          {activeView === "copilot" && (
+            <CopilotView
+              activeClaim={activeClaim}
+              registry={registry}
+              onLogAudit={logAudit}
+            />
+          )}
 
-                {/* Public-research detectability caution */}
-                <div>
-                  <h3 className="font-[family-name:var(--font-serif-display)] text-xl font-medium text-[#C8A96B]">
-                    Public-research detectability caution
-                  </h3>
-                  <div className="mt-3 rounded-lg border border-amber-500/40 bg-amber-950/30 px-4 py-3 text-sm text-amber-100">
-                    {output.detectNote.public_research_note}
-                  </div>
-                  <p className="mt-2 text-xs text-[#929CAB]">
-                    {output.detectNote.recommendation}
+          {activeView === "registry" && (
+            <RegistryView
+              reviews={registry}
+              onOpenReview={handleOpenClaim}
+              onDeleteReview={handleDeleteReview}
+              onResetSamples={handleResetSamples}
+              onNewReview={handleNewBlankClaim}
+            />
+          )}
+
+          {activeView === "remediation" && (
+            <RemediationView
+              tasks={remediationTasks}
+              onUpdateTask={handleUpdateTask}
+              onDeleteTask={handleDeleteTask}
+              onSyncFromRegistry={handleSyncGaps}
+            />
+          )}
+
+          {activeView === "requests" && (
+            <EvidenceRequestsView
+              activeClaim={activeClaim}
+              registry={registry}
+            />
+          )}
+
+          {activeView === "validator" && <ArtifactValidatorView />}
+
+          {activeView === "frameworks" && <FrameworksView />}
+
+          {activeView === "graphsim" && (
+            <GraphSimView reviews={registry} activeClaim={activeClaim} />
+          )}
+
+          {activeView === "audit" && <AuditTrailView events={auditEvents} />}
+
+          {activeView === "dashboard" && (
+            <section
+              aria-label="Cloud Dynasty Light Realm"
+              className="mt-10 overflow-hidden rounded-[14px] border border-[#D9E0E8]/60 bg-[#F4F3EF] px-7 py-10 text-[#030509] shadow-[0_20px_60px_rgba(0,0,0,0.28)] sm:px-10 sm:py-12"
+            >
+              <div className="flex flex-col justify-between gap-8 lg:flex-row lg:items-end">
+                <div className="max-w-2xl">
+                  <p className="font-[family-name:var(--font-mono)] text-[10px] uppercase tracking-[0.26em] text-[#315D91]">
+                    A Different Dimension · 05
+                  </p>
+                  <h2 className="mt-3 font-[family-name:var(--font-display)] text-3xl font-medium leading-[1.12] tracking-[-0.01em] text-[#030509] sm:text-4xl">
+                    Not everything extraordinary lives in darkness.
+                  </h2>
+                  <p className="mt-2 font-[family-name:var(--font-editorial)] text-2xl italic leading-snug text-[#1E293B] sm:text-3xl">
+                    Some things are born in light.
+                  </p>
+                  <p className="mt-4 max-w-xl text-sm leading-relaxed text-[#334155]">
+                    Inspect the relationships between vendor claims, evidence artifacts,
+                    and regulatory mandates—or stress-test remediation scenarios before
+                    committing to production.
                   </p>
                 </div>
 
-                {/* Recommendations */}
-                <div>
-                  <h3 className="font-[family-name:var(--font-serif-display)] text-xl font-medium text-[#C8A96B]">
-                    Recommendations
-                  </h3>
-                  <ul className="mt-2 space-y-1.5 text-sm text-[#D9E0E8]">
-                    {output.score.recommendations.map((rec, idx) => (
-                      <li key={idx}>• {rec}</li>
-                    ))}
-                  </ul>
-                </div>
-
-                {/* Report downloads */}
-                <div className="flex flex-wrap gap-3">
+                <div className="flex shrink-0 flex-wrap items-center gap-3">
                   <button
                     type="button"
-                    onClick={() =>
-                      downloadTextFile(
-                        output.markdownReport,
-                        "vendorproof_report.md",
-                        "text/markdown"
-                      )
-                    }
-                    className="cursor-pointer rounded-[14px] border border-[#AAB7C8] bg-gradient-to-r from-[#315D91] to-[#6550A0] px-4 py-2 text-sm text-[#F4F3EF] transition hover:opacity-95"
+                    onClick={() => setActiveView("graphsim")}
+                    className="cursor-pointer rounded-md border border-[#030509] bg-[#030509] px-5 py-2.5 font-[family-name:var(--font-nav)] text-xs font-medium uppercase tracking-[0.14em] text-[#F4F3EF] transition-colors hover:border-[#C8A96B] hover:bg-[#C8A96B] hover:text-[#030509]"
                   >
-                    Download Markdown Report
+                    Discover the Vision ↗
                   </button>
                   <button
                     type="button"
-                    onClick={() =>
-                      downloadTextFile(
-                        output.htmlReport,
-                        "vendorproof_report.html",
-                        "text/html"
-                      )
-                    }
-                    className="cursor-pointer rounded-[14px] border border-[#AAB7C8] bg-gradient-to-r from-[#315D91] to-[#6550A0] px-4 py-2 text-sm text-[#F4F3EF] transition hover:opacity-95"
+                    onClick={() => setActiveView("frameworks")}
+                    className="cursor-pointer rounded-md border border-[#030509]/25 bg-transparent px-4 py-2.5 font-[family-name:var(--font-nav)] text-xs font-medium uppercase tracking-[0.12em] text-[#030509] transition-colors hover:border-[#030509]"
                   >
-                    Download HTML Report (Cloud Dynasty styled)
+                    Framework Crosswalk
                   </button>
                 </div>
+              </div>
+            </section>
+          )}
+          </div>
+        </main>
 
-                {/* Evidence Request Package */}
+        {/* Monumental Cloud Dynasty Footer */}
+        <footer className="border-t border-[#252F3D] bg-[#030509]/90 px-6 pb-10 pt-12">
+          <div className="mx-auto max-w-[1440px]">
+            <div className="flex flex-col justify-between gap-6 border-b border-[#252F3D]/80 pb-8 md:flex-row md:items-end">
+              <div className="flex items-start gap-4">
+                <CloudDynastyEmblem className="mt-1 h-9 w-9 shrink-0" />
                 <div>
-                  <h3 className="font-[family-name:var(--font-serif-display)] text-xl font-medium text-[#C8A96B]">
-                    Evidence Request Package (for vendor follow-up)
-                  </h3>
-                  <pre className="mt-3 max-h-96 overflow-auto rounded-lg border border-[#252F3D] bg-[#080F1D] p-4 text-xs text-[#D9E0E8]">
-                    {JSON.stringify(output.evidenceRequest, null, 2)}
-                  </pre>
+                  <p className="font-[family-name:var(--font-mono)] text-[10px] uppercase tracking-[0.24em] text-[#C8A96B]">
+                    Infinite Possibilities, One Eternal Dynasty.
+                  </p>
+                  <p className="mt-2 font-[family-name:var(--font-display)] text-4xl font-light uppercase tracking-[0.14em] text-[#D9E0E8] sm:text-5xl lg:text-6xl">
+                    Cloud Dynasty
+                  </p>
                 </div>
               </div>
-            ) : (
-              <div className="mt-4 rounded-lg border border-sky-500/40 bg-sky-950/30 px-4 py-3 text-sm text-sky-100">
-                Configure the claim and evidence above, then click{" "}
-                <strong className="font-semibold">
-                  Run Claim-to-Proof Scoring
-                </strong>
-                .
-              </div>
-            )}
-          </section>
 
-          <hr className="my-10 border-[#252F3D]" />
-          <footer className="pb-6 text-xs text-[#929CAB]">
-            VENDORPROOF AI · Cloud Dynasty · Decision-support only · Not legal
-            advice or certification
-          </footer>
-        </div>
-      </main>
+              <div className="text-left md:text-right">
+                <p className="font-[family-name:var(--font-editorial)] text-xl italic text-[#F4F3EF]">
+                  Beyond Boundaries, Beyond Time.
+                </p>
+                <p className="mt-1 text-xs tracking-[0.06em] text-[#AAB7C8]">
+                  Built on Vision, United by Purpose, Defined by Infinity.
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-5 flex flex-col justify-between gap-2 text-[11px] text-[#929CAB] sm:flex-row sm:items-center">
+              <p>
+                VendorProof AI — Evidence-backed AI governance &amp; compliance intelligence.
+              </p>
+              <p>
+                Decision-support outputs only. Local workspace storage; not legal advice or notified-body certification.
+              </p>
+            </div>
+          </div>
+        </footer>
+      </div>
+
+      <GlobalSearchModal
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+        reviews={registry}
+        remediationTasks={remediationTasks}
+        onOpenClaim={handleOpenClaim}
+        onNavigate={setActiveView}
+      />
     </div>
   );
 }
