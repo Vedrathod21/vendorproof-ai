@@ -191,19 +191,20 @@ VENDORPROOF AI enforces deterministic, inspectable rules directly on structured 
 | :--- | :--- | :--- |
 | **Language** | TypeScript `5.7.2` | End-to-end typed domain logic, UI, server, and scripts |
 | **Frontend** | React `19.0.0`, Vite `6.0.0`, Tailwind CSS `4.1.0` | Interactive workspace, responsive layout, Cloud Dynasty design system |
-| **Backend** | Express `5.3.0`, Node.js `22`, `tsx` `4.23.16` | Dev/production server and rate-limited `/api/copilot/analyze` proxy |
+| **Backend** | Express `5.3.0`, Node.js `22.x`, Vercel Functions (`api/`), `tsx` `4.23.16` | Local Express + Vite server and Vercel serverless API proxies |
 | **Documents** | `jspdf` `4.2.1`, `jspdf-autotable` `5.0.9`, `docx` `9.21.0` | Native binary PDF and DOCX report generation |
 | **Optional AI** | `@google/genai` `3.12.0` | Server-side Gemini AI Compliance Copilot (requires `GEMINI_API_KEY`) |
+| **Infrastructure** | Vercel (`vercel.json`) | Static Vite hosting (`dist/`), SPA rewrites, security headers, serverless APIs |
 | **Persistence** | Browser `localStorage` + SHA-256 JSON backups | Local-only workspace state (no hosted DB configured) |
 | **Testing** | Node built-in test runner (`node:test` via `tsx`) | Unit tests covering scoring, binary inspection, backups, audit chain, and graph |
 
 ### ❤️‍🔥 Technical Expertise — Verified Technologies
 
 <p align="left">
-  <img src="https://skillicons.dev/icons?i=ts,react,vite,tailwind,nodejs,express&theme=dark" alt="Technologies used in this project: TypeScript, React, Vite, Tailwind CSS, Node.js, Express" />
+  <img src="https://skillicons.dev/icons?i=ts,react,vite,tailwind,nodejs,express,vercel&theme=dark" alt="Technologies used in this project: TypeScript, React, Vite, Tailwind CSS, Node.js, Express, Vercel" />
 </p>
 
-*Verification note: Icons correspond directly to packages declared in `package.json` (`typescript`, `react`, `vite`, `tailwindcss`, `express`, and Node.js runtime).*
+*Verification note: Icons correspond directly to packages and deployment configuration present in `package.json` and `vercel.json` (`typescript`, `react`, `vite`, `tailwindcss`, `express`, Node.js `22.x`, and Vercel).*
 
 ---
 
@@ -236,14 +237,24 @@ Copy `.env.example` to `.env` if you want to enable the optional server-side AI 
 cp .env.example .env
 ```
 
-Environment variable in `.env.example`:
+Environment variables in `.env.example`:
 
 ```env
-# Optional — required only to enable POST /api/copilot/analyze
+# Required only to enable server-side AI Compliance Copilot (/api/copilot/analyze)
 GEMINI_API_KEY=
+# Optional model override (defaults to gemini-helium)
+# GEMINI_MODEL=gemini-helium
 ```
 
 > Never commit secrets, access tokens, passwords, or private keys. Without `GEMINI_API_KEY`, the rest of the platform runs normally and `/api/copilot/analyze` cleanly returns HTTP `503`.
+
+### Deploying to Vercel
+
+This repository ships with `vercel.json`, `.gitignore`, Node `22.x` pinned in `package.json`, and dedicated Vercel serverless functions (`api/health.ts`, `api/copilot/analyze.ts`):
+
+1. Push the repository to GitHub (`.gitignore` excludes `node_modules/`, `dist/`, `.env`, `.vercel/`, and `public/assets/aistudio/`).
+2. Import the repository into Vercel — Vercel auto-detects `vercel.json` (`framework: "vite"`, `buildCommand: "npm run build"`, `outputDirectory: "dist"`).
+3. *(Optional)* Add `GEMINI_API_KEY` (and optionally `GEMINI_MODEL`) under **Project Settings → Environment Variables** to enable the live AI Compliance Copilot.
 
 ---
 
@@ -326,6 +337,10 @@ flowchart TD
 
 ```text
 vendorproof-ai/
+├── api/
+│   ├── copilot/
+│   │   └── analyze.ts
+│   └── health.ts
 ├── docs/
 │   ├── ARCHITECTURE.md
 │   ├── TECHNICAL_AUDIT_AND_ROADMAP.md
@@ -379,6 +394,7 @@ vendorproof-ai/
 ├── tests/
 │   └── vendorproof.test.ts
 ├── .env.example
+├── .gitignore
 ├── CHANGELOG.md
 ├── futureroadmap.md
 ├── index.html
@@ -387,6 +403,7 @@ vendorproof-ai/
 ├── README.md
 ├── server.ts
 ├── tsconfig.json
+├── vercel.json
 └── vite.config.ts
 ```
 
@@ -398,13 +415,14 @@ Only verified measurements recorded in this workspace are listed below:
 
 | Experiment | Environment | Metric | Result |
 | :--- | :--- | :--- | :--- |
-| Automated Unit Suite (`npm test`) | Node.js `v22.24.0`, npm `10.9.9`, `tsx --test` | Tests passed & total duration | `11 / 11` passed (`1564.08 ms`) |
-| Static Type Check (`npm run lint`) | TypeScript `5.7.2` (`tsc --noEmit`) | Type errors | `0` errors |
-| Production Build (`npm run build`) | Vite `6.0.0` | Build status | Succeeded |
+| Automated Unit Suite (`npm test`) | Node.js `v22.24.0`, npm `10.9.9`, `tsx --test` | Tests passed & total duration | `11 / 11` passed (`2017.74 ms`) |
+| Static Type Check (`npm run lint`) | TypeScript `5.7.2` (`tsc --noEmit` on `src` + `api`) | Type errors | `0` errors |
+| Production Build (`npm run build`) | Vite `6.0.0` | Build status | Succeeded (`dist/index.html` + assets) |
 | Deliverable Generation (`npm run generate:reports`) | Node.js `v22.24.0` (`jspdf` + `docx`) | Output file sizes | PDF `24 KB` · DOCX `12 KB` |
-| HTTP Readiness Check | Express 5 + Vite dev server (`:3000`) | `GET /` status code | `200` |
+| Live Dev Server & API Checks | Express 5 + Vite (`:3000`) | HTTP responses | `GET /` `200` · `/api/health` `200` · `/api/copilot/analyze` `503` (no key) |
+| Vercel Serverless Handler Verification | Direct handler execution via `tsx` | Status codes enforced | `GET /api/health` `200` · wrong method `405` · no key `503` · invalid JSON/empty question `400` · rate limit `429` |
 
-*Reproducibility*: Run `npm run lint`, `npm test`, `npm run build`, and `npm run generate:reports` from the repository root. Load testing, Playwright E2E benchmarks, and multi-tenant database benchmarks are **not yet run**.
+*Reproducibility*: Run `npm run lint`, `npm test`, `npm run build`, and `npm run generate:reports` from the repository root. Headless browser E2E click-through and load testing are **not yet run** in this container.
 
 ---
 
