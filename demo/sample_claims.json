@@ -1,0 +1,38 @@
+{
+  "samples": [
+    {
+      "vendor_name": "NovaSynth Labs",
+      "product_or_service": "NovaGen Studio",
+      "claim_category": "genai_marking",
+      "claim_statement": "All synthetic image and video outputs are marked with C2PA Content Credentials and an imperceptible watermark. A free detection endpoint is provided.",
+      "claimed_mechanisms": ["C2PA metadata", "Imperceptible watermark (image)", "Detection API"],
+      "evidence_types_provided": [
+        "watermark_spec",
+        "metadata_provenance_spec",
+        "detection_api_or_tool",
+        "robustness_test_report"
+      ]
+    },
+    {
+      "vendor_name": "EchoText AI",
+      "product_or_service": "EchoWriter",
+      "claim_category": "genai_marking",
+      "claim_statement": "Our text model embeds a statistical watermark in every generation that is detectable by our proprietary detector.",
+      "claimed_mechanisms": ["SynthID-style text watermark"],
+      "evidence_types_provided": ["watermark_spec"]
+    },
+    {
+      "vendor_name": "GovernAI Corp",
+      "product_or_service": "Enterprise AI Platform",
+      "claim_category": "ai_governance",
+      "claim_statement": "We operate an ISO 42001-aligned AI management system with documented risk and impact assessments for all production models.",
+      "claimed_mechanisms": [],
+      "evidence_types_provided": [
+        "ai_policy",
+        "risk_assessment_records",
+        "impact_assessment",
+        "supplier_controls"
+      ]
+    }
+  ]
+}
